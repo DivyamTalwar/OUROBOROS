@@ -61,6 +61,31 @@ print(logits.shape, float(loss))
 `hidden_size` must equal `num_attention_heads * head_dim`. Inputs longer than
 `block_size` fail explicitly. `crop_block_size(n)` only decreases that limit.
 
+## Opt-in residual diagnostics
+
+Set `ouroboros_collect_diagnostics=True` in the config to collect per-layer
+metrics during a forward pass:
+
+```python
+config = OuroborosConfig(
+    vocab_size=256,
+    hidden_size=64,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    head_dim=16,
+    ouroboros_collect_diagnostics=True,
+)
+model = OuroborosModel(config)
+model(torch.randint(0, 256, (1, 16)))
+print(model.get_residual_diagnostics())
+```
+
+Each attention and MLP residual reports beta range/mean, absolute gain along the
+updated axis `|1-beta|`, projection error before/after the write, and update
+norm. Collection is disabled by default because scalar extraction synchronizes
+accelerators. Metrics describe the realized update; they do not establish a
+quality improvement.
+
 ## Allocation-aware update
 
 The default geometric update uses `torch.addcmul(x, k, delta)` rather than
