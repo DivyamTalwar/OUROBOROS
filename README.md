@@ -115,6 +115,28 @@ The optional `ShiftLinear` is a zero-padded, one-token causal reference. Its
 streaming-cache interface is intentionally unsupported until cache correctness is
 tested.
 
+## Matched-backbone control lab
+
+Run a seeded geometric-versus-standard-additive smoke experiment from identical
+initial weights and an identical pre-generated token stream:
+
+```bash
+python experiments/paired_control.py --steps 20 --output paired-control.json
+```
+
+The machine-readable receipt records the complete experiment specification,
+initialization and dataset SHA-256 digests, environment, per-step losses and
+gradient norms, active-gradient parameter counts, throughput, and its own
+integrity digest. The additive arm keeps the geometric controller parameters so
+the serialized parameter count is identical, but explicitly reports that those
+parameters are dormant.
+
+This follows the reproducibility patterns used by small training baselines and
+evaluation harnesses while keeping the implementation original. Synthetic-token
+loss is only a plumbing check. Publishable claims still require real data,
+multiple seeds, controlled compute, held-out evaluation, and target-hardware
+measurements.
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
