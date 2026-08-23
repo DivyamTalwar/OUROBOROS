@@ -31,4 +31,8 @@ def validate_pretrained_config_kwargs(config_cls, kwargs):
         raise ValueError("hidden_size must equal num_attention_heads * head_dim")
     if float(values["ouroboros_k_eps"]) <= 0:
         raise ValueError("ouroboros_k_eps must be positive")
+    if values["ouroboros_residual_mode"] not in {"geometric", "additive"}:
+        raise ValueError(
+            "ouroboros_residual_mode must be either 'geometric' or 'additive'"
+        )
     return values

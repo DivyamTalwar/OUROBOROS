@@ -115,6 +115,9 @@ class OuroborosResidual(nn.Module):
     def __init__(self, config):
         super().__init__()
         hidden_size = int(config.hidden_size)
+        self.residual_mode = str(
+            getattr(config, "ouroboros_residual_mode", "geometric")
+        )
 
         self.k_eps = float(getattr(config, "ouroboros_k_eps", 1e-6))
         self.v_sigmoid = bool(getattr(config, "ouroboros_v_sigmoid", True))
@@ -191,7 +194,10 @@ class OuroborosResidual(nn.Module):
         return_diagnostics: bool = False,
     ):
         k, beta, target, projection, delta = self._components(x, k_in, context)
-        output = geometric_update(x, k, delta)
+        if self.residual_mode == "additive":
+            output = x + k_in
+        else:
+            output = geometric_update(x, k, delta)
         if not return_diagnostics:
             return output
         return output, self._diagnostics(x, output, k, beta, target, projection)
@@ -265,6 +271,8 @@ class OuroborosConfig(PretrainedConfig):
     ouroboros_v_constant: bool = False
     ouroboros_v_constant_value: float = 2.0
     ouroboros_collect_diagnostics: bool = False
+    # ``additive`` is a matched-backbone experimental control, not the default.
+    ouroboros_residual_mode: str = "geometric"
     # Initialize beta; clamped to [0, 2]. Use 1.0 by default for baseline comparability.
     ouroboros_beta_init: float = 1.0
 
@@ -317,7 +325,11 @@ class OuroborosModel(PreTrainedModel):
             logits = self.lm_head(x)
             logits = logits.float()  # use tf32/fp32 for logits
             logits = logits * logits_scale
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1)
+            loss = F.cross_entropy(
+                logits.reshape(-1, logits.size(-1)),
+                targets.reshape(-1),
+                ignore_index=-1,
+            )
         elif output_all_seq:
             logits = self.lm_head(x[:, :, :])
             logits = logits * logits_scale
