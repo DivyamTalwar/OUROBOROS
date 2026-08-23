@@ -61,6 +61,23 @@ print(logits.shape, float(loss))
 `hidden_size` must equal `num_attention_heads * head_dim`. Inputs longer than
 `block_size` fail explicitly. `crop_block_size(n)` only decreases that limit.
 
+## Allocation-aware update
+
+The default geometric update uses `torch.addcmul(x, k, delta)` rather than
+materializing `delta * k` as a Python-level intermediate before addition. An
+explicit reference implementation remains in `model.geometric`, with output and
+backward-gradient parity covered by tests.
+
+Measure the two paths on the target hardware:
+
+```bash
+python benchmarks/geometric_update.py --device cpu --iterations 200
+```
+
+On CUDA the script also reports peak allocated memory. The measurable acceptance
+target is equal outputs/gradients and no increase in peak allocation; this
+repository does not claim a hardware-independent latency improvement.
+
 ## Research status and benchmark policy
 
 The spectral statement above is an exact fixed-`k`, fixed-`beta` property.
