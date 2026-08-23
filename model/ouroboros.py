@@ -251,6 +251,12 @@ class OuroborosModel(PreTrainedModel):
         init_gpt_weights(self, config)
 
     def forward(self, idx, targets=None, return_logits=True, output_all_seq=False):
+        if idx.ndim != 2:
+            raise ValueError("idx must have shape (batch, sequence)")
+        if idx.size(1) > self.config.block_size:
+            raise ValueError(
+                f"sequence length {idx.size(1)} exceeds block_size {self.config.block_size}"
+            )
         x = self.transformer.wte(idx)  # token embeddings of shape (b, t, hidden_size)
         for block in self.transformer.h:
             x = block(x)
@@ -281,8 +287,13 @@ class OuroborosModel(PreTrainedModel):
         return logits, loss
 
     def crop_block_size(self, block_size):
-        """Model surgery to decrease the block size if necessary."""
-        pass
+        """Decrease the configured maximum sequence length."""
+        block_size = int(block_size)
+        if block_size <= 0:
+            raise ValueError("block_size must be positive")
+        if block_size > self.config.block_size:
+            raise ValueError("crop_block_size cannot increase the configured block size")
+        self.config.block_size = block_size
 
     def estimate_mfu(self, fwdbwd_per_iter, dt):
         """Estimate model flops utilization (MFU) in units of A100 bfloat16 peak FLOPS."""
