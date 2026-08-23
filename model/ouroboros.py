@@ -9,6 +9,7 @@ from transformers.modeling_utils import PreTrainedModel
 
 from .rmsnorm import RMSNorm
 from .kv_shift import ShiftLinear
+from .cache import OuroborosCache, OuroborosLayerCache
 from .init_utils import init_gpt_weights
 from .pydantic_config import validate_pretrained_config_kwargs
 from .rotary import Rotary, apply_rotary_emb
@@ -54,30 +55,87 @@ class CausalSelfAttention(nn.Module):
             # Apply RMSNorm to each head's output dimension
             self.subln = RMSNorm(self.head_dim, eps=1e-5, elementwise_affine=True)
 
-    def forward(self, x):
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        cache: OuroborosLayerCache | None = None,
+        use_cache: bool = False,
+    ):
         B, T, C = x.size()  # batch size, sequence length, embedding dimensionality (hidden_size)
+        past_length = cache.sequence_length if cache is not None else 0
         q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
         if self.use_k_shift:
-            k = self.c_k(x, None).view(B, T, self.n_head, self.head_dim)
+            key_result = self.c_k(
+                x,
+                None if cache is None else cache.key_shift_state,
+                use_cache=use_cache,
+            )
+            if use_cache:
+                k, key_shift_state = key_result
+            else:
+                k, key_shift_state = key_result, None
+            k = k.view(B, T, self.n_head, self.head_dim)
         else:
             k = self.c_k(x).view(B, T, self.n_head, self.head_dim)
+            key_shift_state = None
         if self.use_v_shift:
-            v = self.c_v(x, None).view(B, T, self.n_head, self.head_dim)
+            value_result = self.c_v(
+                x,
+                None if cache is None else cache.value_shift_state,
+                use_cache=use_cache,
+            )
+            if use_cache:
+                v, value_shift_state = value_result
+            else:
+                v, value_shift_state = value_result, None
+            v = v.view(B, T, self.n_head, self.head_dim)
         else:
             v = self.c_v(x).view(B, T, self.n_head, self.head_dim)
-        cos, sin = self.rotary(q)
+            value_shift_state = None
+        cos, sin = self.rotary(q, position_offset=past_length)
         q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
         if self.use_qk_rmsnorm:
             q = self.q_rms(q)
             k = self.k_rms(k)
-        y = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), is_causal=True)
+        current_keys = k.transpose(1, 2)
+        current_values = v.transpose(1, 2)
+        if cache is not None:
+            if cache.keys.shape[:2] != current_keys.shape[:2] or cache.keys.shape[-1] != self.head_dim:
+                raise ValueError("attention cache shape does not match this layer")
+            if cache.keys.device != x.device or cache.keys.dtype != current_keys.dtype:
+                raise ValueError("attention cache must match input device and projected dtype")
+            keys = torch.cat((cache.keys, current_keys), dim=-2)
+            values = torch.cat((cache.values, current_values), dim=-2)
+            query_positions = torch.arange(past_length, past_length + T, device=x.device)
+            key_positions = torch.arange(keys.shape[-2], device=x.device)
+            causal_mask = key_positions.unsqueeze(0) <= query_positions.unsqueeze(1)
+            y = F.scaled_dot_product_attention(
+                q.transpose(1, 2),
+                keys,
+                values,
+                attn_mask=causal_mask,
+                is_causal=False,
+            )
+        else:
+            keys, values = current_keys, current_values
+            y = F.scaled_dot_product_attention(
+                q.transpose(1, 2), keys, values, is_causal=True
+            )
 
         if self.using_groupnorm:
             y = self.subln(y)
 
         y = y.transpose(1, 2).contiguous().reshape(B, T, self.n_head * self.head_dim)
         y = self.c_proj(y)
-        return y
+        if not use_cache:
+            return y
+        return y, OuroborosLayerCache(
+            keys=keys.detach(),
+            values=values.detach(),
+            key_shift_state=key_shift_state,
+            value_shift_state=value_shift_state,
+        )
 
 
 class MLP(nn.Module):
@@ -211,9 +269,19 @@ class OuroborosBlock(nn.Module):
         )
         self.last_diagnostics = {}
 
-    def forward(self, x):
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        cache: OuroborosLayerCache | None = None,
+        use_cache: bool = False,
+    ):
         x_norm = self.ln_1(x)
-        k_attn = self.attn(x_norm)
+        attention_result = self.attn(x_norm, cache=cache, use_cache=use_cache)
+        if use_cache:
+            k_attn, next_cache = attention_result
+        else:
+            k_attn, next_cache = attention_result, None
         if self.collect_diagnostics:
             x, attn_diagnostics = self.ouroboros_attn(
                 x, k_in=k_attn, context=x_norm, return_diagnostics=True
@@ -233,7 +301,9 @@ class OuroborosBlock(nn.Module):
             }
         else:
             x = self.ouroboros_mlp(x, k_in=k_mlp, context=x_norm)
-        return x
+        if not use_cache:
+            return x
+        return x, next_cache
 
 @dataclass
 class OuroborosConfig(PretrainedConfig):
@@ -297,16 +367,48 @@ class OuroborosModel(PreTrainedModel):
         self.ln_f = RMSNorm(config.hidden_size)
         init_gpt_weights(self, config)
 
-    def forward(self, idx, targets=None, return_logits=True, output_all_seq=False):
+    def forward(
+        self,
+        idx,
+        targets=None,
+        return_logits=True,
+        output_all_seq=False,
+        *,
+        past_key_values: OuroborosCache | None = None,
+        use_cache: bool = False,
+    ):
         if idx.ndim != 2:
             raise ValueError("idx must have shape (batch, sequence)")
-        if idx.size(1) > self.config.block_size:
+        if idx.size(1) == 0:
+            raise ValueError("idx must contain at least one token")
+        if use_cache and self.training:
+            raise RuntimeError("KV caching is inference-only; call model.eval() first")
+        if use_cache and targets is not None:
+            raise ValueError("targets are not supported when use_cache=True")
+        if past_key_values is not None and not use_cache:
+            raise ValueError("past_key_values requires use_cache=True")
+        if past_key_values is not None and len(past_key_values) != len(self.transformer.h):
+            raise ValueError("past_key_values must contain one entry per decoder layer")
+        past_length = 0 if past_key_values is None else past_key_values[0].sequence_length
+        if past_key_values is not None and any(
+            layer.sequence_length != past_length for layer in past_key_values
+        ):
+            raise ValueError("all layer caches must have the same sequence length")
+        total_length = past_length + idx.size(1)
+        if total_length > self.config.block_size:
             raise ValueError(
-                f"sequence length {idx.size(1)} exceeds block_size {self.config.block_size}"
+                f"cached sequence length {total_length} exceeds block_size {self.config.block_size}"
             )
         x = self.transformer.wte(idx)  # token embeddings of shape (b, t, hidden_size)
-        for block in self.transformer.h:
-            x = block(x)
+        next_key_values = []
+        for layer_index, block in enumerate(self.transformer.h):
+            layer_cache = None if past_key_values is None else past_key_values[layer_index]
+            block_result = block(x, cache=layer_cache, use_cache=use_cache)
+            if use_cache:
+                x, next_cache = block_result
+                next_key_values.append(next_cache)
+            else:
+                x = block_result
         x = self.ln_f(x)
 
         logits_scale = 1.0
@@ -331,7 +433,65 @@ class OuroborosModel(PreTrainedModel):
         if not return_logits:
             logits = None
 
-        return logits, loss
+        if not use_cache:
+            return logits, loss
+        return logits, loss, tuple(next_key_values)
+
+    @torch.inference_mode()
+    def generate_tokens(
+        self,
+        idx: torch.Tensor,
+        max_new_tokens: int,
+        *,
+        temperature: float = 0.0,
+        top_k: int | None = None,
+        use_cache: bool = True,
+    ) -> torch.Tensor:
+        """Generate tokens with an exact dynamic KV cache or a reference path."""
+
+        if max_new_tokens < 0:
+            raise ValueError("max_new_tokens must be non-negative")
+        if temperature < 0:
+            raise ValueError("temperature must be non-negative")
+        if top_k is not None and top_k <= 0:
+            raise ValueError("top_k must be positive")
+        if idx.ndim != 2 or idx.shape[1] == 0:
+            raise ValueError("idx must have shape (batch, non-empty sequence)")
+        if idx.shape[1] + max_new_tokens > self.config.block_size:
+            raise ValueError("prompt plus generated tokens exceeds block_size")
+
+        was_training = self.training
+        self.eval()
+        try:
+            output = idx
+            cache = None
+            logits = None
+            if use_cache:
+                logits, _, cache = self(output, use_cache=True)
+            for _ in range(max_new_tokens):
+                if not use_cache:
+                    logits, _ = self(output)
+                next_logits = logits[:, -1, :] if logits.shape[1] > 1 else logits[:, 0, :]
+                if top_k is not None:
+                    values, _ = torch.topk(next_logits, min(top_k, next_logits.shape[-1]))
+                    next_logits = next_logits.masked_fill(
+                        next_logits < values[:, [-1]], float("-inf")
+                    )
+                if temperature == 0:
+                    next_token = torch.argmax(next_logits, dim=-1, keepdim=True)
+                else:
+                    probabilities = F.softmax(next_logits / temperature, dim=-1)
+                    next_token = torch.multinomial(probabilities, num_samples=1)
+                output = torch.cat((output, next_token), dim=1)
+                if use_cache:
+                    logits, _, cache = self(
+                        next_token,
+                        past_key_values=cache,
+                        use_cache=True,
+                    )
+            return output
+        finally:
+            self.train(was_training)
 
     def get_residual_diagnostics(self):
         """Return per-layer metrics from the most recent instrumented forward pass."""

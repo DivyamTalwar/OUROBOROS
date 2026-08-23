@@ -23,6 +23,8 @@ accuracy, forgetting, or gradient stability.
 - causal scaled dot-product attention, RoPE, QK RMSNorm, and SwiGLU
 - bounded per-token beta gates and scalar write targets
 - optional causal one-token key/value shift reference
+- exact dynamic KV caching for autoregressive decoding, including shifted K/V
+- deterministic or sampled token generation with cached/reference parity tests
 - tied token embedding / language-model head
 - import, forward/backward, configuration, and block-size regression tests
 
@@ -111,9 +113,28 @@ backed by an additive-residual control with matched parameters/FLOPs, identical
 data order, multiple seeds, learning curves, downstream evaluation, and
 activation/gradient diagnostics.
 
-The optional `ShiftLinear` is a zero-padded, one-token causal reference. Its
-streaming-cache interface is intentionally unsupported until cache correctness is
-tested.
+## Exact autoregressive cache
+
+`generate_tokens` offers a dynamic per-layer KV cache and a slower full-prefix
+reference path. RoPE positions, causal masking, and optional `ShiftLinear`
+state are carried across decode calls. Cache use is inference-only and fails
+before exceeding `block_size`.
+
+```python
+model.eval()
+generated = model.generate_tokens(tokens[:, :8], max_new_tokens=16, use_cache=True)
+```
+
+Cached token-by-token logits are tested against full-sequence logits with and
+without shifted keys/values. Measure the benefit on target hardware:
+
+```bash
+python benchmarks/kv_cache_generation.py --device cpu
+```
+
+The interface follows the dynamic-cache pattern used by modern inference
+runtimes while remaining an original, repository-local implementation. It does
+not claim a hardware-independent speed-up.
 
 ## License
 

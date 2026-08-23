@@ -25,8 +25,15 @@ class Rotary(nn.Module):
         inv_freq = 1.0 / (base ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
         self.register_buffer("inv_freq", inv_freq / float(rope_ratio), persistent=False)
 
-    def forward(self, x: torch.Tensor):
-        positions = torch.arange(x.shape[1], device=x.device, dtype=self.inv_freq.dtype)
+    def forward(self, x: torch.Tensor, *, position_offset: int = 0):
+        if position_offset < 0:
+            raise ValueError("position_offset must be non-negative")
+        positions = torch.arange(
+            position_offset,
+            position_offset + x.shape[1],
+            device=x.device,
+            dtype=self.inv_freq.dtype,
+        )
         frequencies = torch.outer(positions, self.inv_freq.to(device=x.device))
         embedding = torch.cat((frequencies, frequencies), dim=-1)
         cos = embedding.cos().to(dtype=x.dtype)[None, :, None, :]
