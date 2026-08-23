@@ -12,6 +12,7 @@ from .kv_shift import ShiftLinear
 from .init_utils import init_gpt_weights
 from .pydantic_config import validate_pretrained_config_kwargs
 from .rotary import Rotary, apply_rotary_emb
+from .geometric import geometric_update
 
 
 def _logit(p: float) -> float:
@@ -163,8 +164,7 @@ class OuroborosResidual(nn.Module):
                 v = torch.sigmoid(v) * self.v_sigmoid_scale
 
         delta = (beta * (v - proj)).to(dtype=x.dtype)  # (B, T, 1)
-        update = delta * k
-        return x + update
+        return geometric_update(x, k, delta)
 
 
 class OuroborosBlock(nn.Module):
